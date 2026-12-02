@@ -146,6 +146,49 @@ answers = answer_vllm("encoded/", max_model_len=40960)          # vLLM in a subp
 - **Prefix algebra.** `prefix_ops` concatenates separately encoded documents, extends a
   served prefix with native tokens and truncates.
 
+## Serve with `vllm serve`
+
+`answer_vllm` runs vLLM in one process, where the connector reads prefixes from memory. A server
+(`vllm serve`, streaming, tensor parallelism) runs the engine in other processes, so publish each
+document to a store directory that the server's scheduler and every worker read; each
+tensor-parallel rank reads only its own KV heads:
+
+```python
+from speculative_encoding.serving.documents import write_document
+
+doc = enc.encode(open("contract.txt").read())
+key = write_document("/data/se-store", doc.full)  # full-attention targets
+```
+
+```bash
+vllm serve Qwen/Qwen3-14B --revision 40c069824f4251a91eefaf281ebe4c544efd3e18 --tensor-parallel-size 2 \
+  --kv-transfer-config '{"kv_connector": "TranslatedKVConnector", "kv_role": "kv_both",
+    "kv_connector_module_path": "speculative_encoding.serving.vllm_connector",
+    "kv_connector_extra_config": {"store": "/data/se-store"}}'
+```
+
+A request names the document, its prompt starts with the document's tokens, and its cache salt
+is the key (or the key, `:` and anything, e.g. a tenant id):
+
+```python
+q = enc.question("Who signed the agreement?")
+httpx.post("http://localhost:8000/v1/completions", json={
+    "model": "Qwen/Qwen3-14B", "prompt": doc.full.prefix_ids + q.after_ids, "max_tokens": 200,
+    "kv_transfer_params": {"document": key}, "cache_salt": key})
+```
+
+- `meta.json` records the target model (Hugging Face id and revision), the translator (checkpoint
+  revision, and the source-side fingerprint `EncodedMemory` uses), the token ids and the K/V
+  geometry. The server loads a document only if it was published for the served model and revision
+  (pass `--revision`), with its layers, KV heads and head size. Otherwise the request is prefilled
+  and the server logs the first mismatch of each kind.
+- vLLM caches loaded blocks under the prompt's tokens and salt; the salt rule keeps them away from
+  natively prefilled requests and from other documents.
+- A document that disappears or cannot be read after the scheduler checked it fails the request
+  (vLLM's default `kv_load_failure_policy`, `"fail"`).
+- The load runs inside the engine step, so every running request waits for it. Gemma and Qwen 3.5
+  targets still answer in process (`answer_vllm`).
+
 ## Speed
 
 Time to first token, native prefill vs answering from a translated cache, with the source's reading and the
@@ -206,7 +249,7 @@ Read in this order:
 | `speculative_encoding/handoff.py`, `prefix_ops.py` | encoding from token ids (relays); prefix algebra and key rotation |
 | `speculative_encoding/settings.py` | library switches; CUDA vs CPU/MPS |
 | `speculative_encoding/translator/` | `model` (the translator), `compressor`, `hf` (each model's HF interface), `fast_inference` and `kernels` (CUDA fast path) |
-| `speculative_encoding/serving/` | `hf_engine` (answer with HF), `vllm_engine` and `vllm_connector` (answer with vLLM), `transformers_compat` |
+| `speculative_encoding/serving/` | `hf_engine` (answer with HF), `vllm_engine` and `vllm_connector` (answer with vLLM), `documents` (the store `vllm serve` reads), `transformers_compat` |
 
 ## Provenance
 
