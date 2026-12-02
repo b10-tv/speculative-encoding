@@ -151,13 +151,33 @@ class TranslatedKVConnector(KVConnectorBase_V1):
             assert cache.ndim in (4, 5), shape
             assert block_size % cache.shape[2] == 0, shape
             impl = self._static[name].impl
-            update = getattr(impl, "do_kv_cache_update", None)
-            if update is None or list(inspect.signature(update).parameters)[:2] != ["layer", "key"]:
+            if not self._writes_cache(impl):
+                inner = getattr(impl, "general_impl", None)
+                what = type(impl).__name__
+                if inner is not None:
+                    what += f" (general_impl {type(inner).__name__})"
                 raise NotImplementedError(
                     f"{name}: injecting K/V needs an attention backend with "
                     f"do_kv_cache_update(layer, key, value, kv_cache, slot_mapping); "
-                    f"{type(impl).__name__} has none (MLA backends are not supported)")
+                    f"{what} has none (MLA backends are not supported)")
             self._caches[layer] = cache
+
+    @staticmethod
+    def _writes_cache(impl):
+        """Whether ``impl`` has ``do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)``.
+        vLLM main's composite backends (``TRITON_FLASH_ATTN``, ``TRITON_FLASHINFER``) take
+        ``(*args, **kwargs)`` and forward the write to ``general_impl``, so that impl's signature
+        is checked; ``_write_kv`` still calls ``impl``, as vLLM does."""
+
+        def takes_layer_key(candidate):
+            update = getattr(candidate, "do_kv_cache_update", None)
+            return update is not None and (
+                list(inspect.signature(update).parameters)[:2] == ["layer", "key"])
+
+        if takes_layer_key(impl):
+            return True
+        return hasattr(impl, "do_kv_cache_update") and takes_layer_key(
+            getattr(impl, "general_impl", None))
 
     def _is_state_layer(self, name):
         return isinstance(getattr(self._static.get(name), "kv_cache", None), (list, tuple))
