@@ -4,6 +4,7 @@ translator, and download one pair's files from the Hugging Face repo (``resolve`
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 import torch
 from speculative_encoding.translator.model import SourceGeometry, TargetGeometry, UnifiedConfig
@@ -367,6 +368,14 @@ class Resolved:
     compressors: dict = field(default_factory=dict)  # {ratio: compressor .pt path}
     files: list = field(default_factory=list)  # the repo paths downloaded
     revision: str | None = None  # the repo commit the files come from
+
+
+def hub_revision(folder) -> str | None:
+    """The Hugging Face commit a checkpoint folder was downloaded at (``resolve`` puts files in
+    the Hub cache, ``.../snapshots/<commit>/...``); None for any other folder."""
+
+    found = re.search(r"/snapshots/([0-9a-f]{40})(/|$)", Path(folder).absolute().as_posix())
+    return found[1] if found else None
 
 
 def compressor_folder(ratio, compressors: str = COMPRESSOR_FOLDER) -> str:

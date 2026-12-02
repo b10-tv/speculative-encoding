@@ -25,7 +25,8 @@ The connector reads ``STORE`` in this process, so vLLM runs with
 free-form sampling to ``SamplingParams``; such records take ``text`` from vLLM's detokenized
 output and carry ``samples`` when ``n > 1``. No streaming: ``LLM.generate`` returns finished
 outputs, and ``AsyncLLM`` runs the engine core in another process, where ``STORE`` is not
-visible; use ``hf_engine.stream``.
+visible; use ``hf_engine.stream``, or publish the document (``documents.write_document``) and
+stream from ``vllm serve``.
 """
 
 from __future__ import annotations

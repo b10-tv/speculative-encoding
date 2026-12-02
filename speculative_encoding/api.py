@@ -36,7 +36,7 @@ from speculative_encoding import settings
 from speculative_encoding import encode as E
 from speculative_encoding import models as se_models
 from speculative_encoding import prompts as se_prompts
-from speculative_encoding.checkpoints import load_checkpoint
+from speculative_encoding.checkpoints import hub_revision, load_checkpoint
 from speculative_encoding.encode import EncodedMemory
 from speculative_encoding.models import CATALOG, HostRows, generation_config, source_rows_host
 from speculative_encoding.translator import compressor as C
@@ -207,12 +207,15 @@ class SpeculativeEncoder:
     ``models``: ``{model key: (ModelInterface, tokenizer)}`` to use instead of catalog
     checkpoints (e.g. tiny random models, ``examples/quickstart_cpu.py``).
     ``load_source=False``: never load the source model; ``encode`` then needs
-    ``source_rows`` or ``memory``."""
+    ``source_rows`` or ``memory``. ``translator_revision``: the checkpoint's commit, recorded
+    in every item's ``meta["translator"]`` (``from_pretrained`` reads it from a Hub path)."""
 
     def __init__(self, translator, source: str, target: str, *, compressors=None,
                  device="cuda", level: int | None = None, chunk: int = 32768,
-                 write_chunk: int = 16384, load_source: bool = True, models: dict | None = None):
+                 write_chunk: int = 16384, load_source: bool = True, models: dict | None = None,
+                 translator_revision: str | None = None):
         self.device, self.source_key, self.target_key = torch.device(device), source, target
+        self.translator_revision = translator_revision
         self.level = settings.resolve_level(level, self.device)
         self.chunk, self.write_chunk = int(chunk), int(write_chunk)
         self.translator = translator.to(self.device).eval().requires_grad_(False)
@@ -230,7 +233,8 @@ class SpeculativeEncoder:
 
         self = cls.__new__(cls)
         for name in ("device", "source_key", "level", "chunk", "write_chunk", "translator",
-                     "compressors", "source", "source_tokenizer", "park_source", "config"):
+                     "translator_revision", "compressors", "source", "source_tokenizer",
+                     "park_source", "config"):
             setattr(self, name, getattr(owner, name))
         self.target_key = target
         if load_target:
@@ -289,6 +293,7 @@ class SpeculativeEncoder:
         # maps (compressor.question_rows), so compression needs those weights too.
         sources = [source] + ([target] if compressors and target != source else [])
         translator = load_checkpoint(checkpoint, sources=sources, targets=[target], dtype=dtype)
+        kwargs.setdefault("translator_revision", hub_revision(checkpoint))
         return cls(translator, source, target, compressors=compressors, **kwargs)
 
     @classmethod
@@ -307,6 +312,7 @@ class SpeculativeEncoder:
         targets = sorted({target for _, target in pairs})
         sources = sorted({source for source, _ in pairs} | (set(targets) if compressors else set()))
         translator = load_checkpoint(checkpoint, sources=sources, targets=targets, dtype=dtype)
+        kwargs.setdefault("translator_revision", hub_revision(checkpoint))
         pool = dict(models or {})
         for key in sorted({key for pair in pairs for key in pair} - set(pool)):
             _, interface, tokenizer = se_models.load_catalog(key, torch.device(device))
@@ -581,7 +587,10 @@ class SpeculativeEncoder:
                 full_prefix = torch.stack([full["kv"][layer] for layer in sorted(full["kv"])])
         common = dict(target=self.target_key, header_tokens=len(header),
                       doc_tokens=len(sample.target.doc_ids), engine=self.engine)
-        meta = {"source": self.source_key, "source_doc_tokens": len(sample.source.doc_ids)}
+        meta = {"source": self.source_key, "source_doc_tokens": len(sample.source.doc_ids),
+                "translator": {"revision": self.translator_revision,
+                               "source_fingerprint": E.translator_fingerprint(
+                                   self.translator, self.source_key)}}
         result = EncodedDocument(Encoded(
             arm="full", prefix=self._served(full_prefix, prefix_device),
             prefix_ids=header + list(sample.target.doc_ids), questions=list(questions),
@@ -704,7 +713,7 @@ class MultiTargetEncoder:
     def __init__(self, translator, source: str, targets, *, compressors=None, device="cuda",
                  level: int | None = None, chunk: int = 32768, write_chunk: int = 16384,
                  load_source: bool = True, offload_targets: bool = False,
-                 models: dict | None = None):
+                 models: dict | None = None, translator_revision: str | None = None):
         targets = [targets] if isinstance(targets, str) else list(targets)
         if not targets or len(set(targets)) != len(targets):
             raise ValueError(f"targets: one or more distinct model keys, got {targets}")
@@ -714,6 +723,7 @@ class MultiTargetEncoder:
         self.chunk, self.write_chunk = int(chunk), int(write_chunk)
         self.offload_targets = bool(offload_targets)
         self.translator = translator.to(self.device).eval().requires_grad_(False)
+        self.translator_revision = translator_revision
         _load_shared(self, compressors, load_source, self.models)
         # The source side (prefill, encoder memory) never touches a target model.
         self._source_view = SpeculativeEncoder._shared(self, targets[0], load_target=False)
@@ -732,6 +742,7 @@ class MultiTargetEncoder:
         targets = [targets] if isinstance(targets, str) else list(targets)
         sources = [source] + ([t for t in targets if t != source] if compressors else [])
         translator = load_checkpoint(checkpoint, sources=sources, targets=targets, dtype=dtype)
+        kwargs.setdefault("translator_revision", hub_revision(checkpoint))
         return cls(translator, source, targets, compressors=compressors, **kwargs)
 
     def encoder(self, target: str) -> SpeculativeEncoder:
