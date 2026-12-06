@@ -1,11 +1,15 @@
 """vLLM KV connectors: inject a translated or compressed prefix into a request's KV blocks
-(``TranslatedKVConnector``, ``HybridKVConnector``), and reuse one document across models
+(``TranslatedKVConnector``, ``HybridKVConnector``), serve published documents to ``vllm serve``
+(``TranslatedKVConnector`` with a document store), and reuse one document across models
 (``FirstHitMultiConnector``, a prototype)."""
 
 from __future__ import annotations
 
 import inspect
+import logging
+import os
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 import torch
@@ -13,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1, KVConnectorMetadata)
 from speculative_encoding import settings
 from speculative_encoding.encode import prefix_tokens
+from speculative_encoding.serving import documents
 import hashlib
 import threading
 import time
@@ -33,6 +38,14 @@ from typing import Any, Callable
 # ``STORE``, not a copy. Run vLLM with ``VLLM_ENABLE_V1_MULTIPROCESSING=0`` so the connector's
 # worker side shares the process; with tensor parallelism > 1 each worker loads the prefix from
 # ``settings.vllm_export_dir`` and keeps its own KV heads.
+#
+# ``vllm serve`` (or any multiprocess engine) has no ``STORE`` it can see: there the connector
+# serves documents a producer published into a store directory (``documents.write_document``,
+# ``kv_connector_extra_config={"store": <dir>}``). The scheduler and every worker read the store
+# themselves; each tensor-parallel rank reads only its own KV heads.
+
+# A child of vLLM's logger, so vLLM's handler shows and formats these lines.
+logger = logging.getLogger(f"vllm.{__name__}")
 
 # Injected prefixes by name: [layers, 2, tokens, kv_heads, head_dim] or a HybridWriter dict.
 STORE: dict[str, torch.Tensor] = {}
@@ -44,6 +57,9 @@ class InjectMetadata(KVConnectorMetadata):
     loads: list = field(default_factory=list)
     # (STORE name, tokens, block ids per group): parity reads vLLM's own cache back
     captures: list = field(default_factory=list)
+    # (document key, its publish id, first token to load, end token, document tokens, dtype name,
+    # block ids per group): loads from the document store
+    documents: list = field(default_factory=list)
 
 
 def _layer(name):
@@ -59,12 +75,24 @@ class TranslatedKVConnector(KVConnectorBase_V1):
     tokens, gated-delta states), written into each layer's own KV cache group
     (``HybridKVConnector``: vLLM's hybrid allocator). A request with ``{"capture": name}`` gets
     its prompt's cache copied back into ``STORE[name]`` (same dict) after its forward pass.
+
+    With ``kv_connector_extra_config["store"]`` (a directory the scheduler and every worker can
+    read), a request with ``kv_transfer_params={"document": key}`` instead loads its prompt's
+    first tokens from that published document, and ``inject`` / ``capture`` are ignored. It
+    loads only when the document was published for this model (Hugging Face id and revision,
+    layers, KV heads, head size), the prompt starts with the document's token ids, and the
+    request's ``cache_salt`` is the key (or the key, ":" and anything: vLLM caches the loaded
+    blocks under the prompt's tokens and salt, so they serve only requests for that document).
+    Otherwise the request is prefilled; the first mismatch of each kind is logged. ``model`` /
+    ``revision``: the identity documents must carry (default: the served model and the commit
+    vLLM loaded). Full-attention models with one KV cache group only.
     """
 
     def __init__(self, vllm_config, role, kv_cache_config=None):
         super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
         self._block_size = vllm_config.cache_config.block_size
         self._pending, self._captures, self._caches = {}, {}, {}
+        self._failed_blocks: set[int] = set()
         # Attention layers by layer index: their backend writes injected K/V (_write_kv).
         self._static = vllm_config.compilation_config.static_forward_context
         self._layer_names = {}
@@ -79,16 +107,150 @@ class TranslatedKVConnector(KVConnectorBase_V1):
             self._group_block_size[group_index] = int(block_size)
             for name in group.layer_names:
                 self._group[_layer(name)] = group_index
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        extra = dict(getattr(transfer, "kv_connector_extra_config", None) or {})
+        self._store = Path(extra["store"]) if extra.get("store") else None
+        if self._store is not None:
+            self._init_store(vllm_config, groups, extra)
+
+    def _init_store(self, vllm_config, groups, extra):
+        if len(groups) != 1 or not _keeps_every_token(groups[0]):
+            raise ValueError(
+                "serving documents (kv_connector_extra_config['store']) needs a model whose "
+                "layers are all full attention in one KV cache group; this one has "
+                f"{len(groups)} group(s)")
+        speculative = getattr(vllm_config, "speculative_config", None)
+        if speculative is not None and speculative.method not in ("ngram", "ngram_gpu", "suffix"):
+            raise ValueError(
+                "documents hold the target model's K/V only: speculative decoding with a draft "
+                f"model ({speculative.method}) is not supported (ngram and suffix are)")
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if any(getattr(parallel, name, 1) > 1 for name in (
+                "decode_context_parallel_size", "prefill_context_parallel_size")):
+            raise ValueError("serving documents does not support context parallelism (each rank "
+                             "would need its share of the tokens, not all of them)")
+        model_config = vllm_config.model_config
+        self._served = served_model(model_config, extra)
+        self._num_layers = model_config.get_total_num_hidden_layers()
+        self._num_kv_heads = model_config.get_total_num_kv_heads()
+        self._head_size = model_config.get_head_size()
+        # Scheduler side: published documents by key (most recent last, with their meta.json's
+        # stat, so a key published again is read again), each request's match.
+        self._documents: OrderedDict[str, tuple] = OrderedDict()
+        self._matches: dict[str, documents.Document | None] = {}
+        self._warned: set[str] = set()
+        # Worker side.
+        self._reader: documents.StagedReader | None = None
+        logger.info("serving documents from %s for %s@%s", self._store, *self._served)
 
     # Scheduler side.
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         params = request.kv_transfer_params or {}
+        if self._store is not None:
+            document = self._match(request)
+            if document is None:
+                return 0, False
+            return max(0, self._document_tokens(request, document) - num_computed_tokens), False
         if "inject" not in params:
             return 0, False
         return max(0, int(params["tokens"]) - num_computed_tokens), False
 
+    def _skip(self, kind, message, *args):
+        # Clients choose document keys: warn once per kind of problem, never per key.
+        log = logger.debug if kind in self._warned else logger.warning
+        self._warned.add(kind)
+        log(message + "; prefilling the request", *args)
+
+    def _document(self, key):
+        """The published document ``key`` if it was published for this model, else None."""
+
+        signature = None
+        if documents.KEY.fullmatch(key):
+            try:
+                stat = os.stat(self._store / key / "meta.json")
+                signature = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                pass
+        cached = self._documents.get(key)
+        if cached is not None and signature is not None and cached[1] == signature:
+            self._documents.move_to_end(key)
+            return cached[0]
+        self._documents.pop(key, None)
+        try:
+            document = documents.read_document(self._store, key)
+        except FileNotFoundError:
+            self._skip("missing", "document %r is not in %s", key, self._store)
+            return None
+        except Exception as error:  # noqa: BLE001 - store contents are untrusted
+            self._skip("invalid", "document %r is not readable: %s", key, error)
+            return None
+        model, revision = self._served
+        # An unknown revision identifies only a model loaded from a local folder.
+        if (document.model, document.revision) != self._served or (
+                revision is None and not os.path.isabs(model)):
+            self._skip("model", "document %r was published for %s@%s; this server runs %s@%s",
+                       key, document.model, document.revision, model, revision)
+            return None
+        geometry = (self._num_layers, self._num_kv_heads, self._head_size)
+        if (document.num_layers, document.num_kv_heads, document.head_size) != geometry:
+            self._skip("geometry", "document %r has %d layers x %d KV heads x %d; this model "
+                       "has %d x %d x %d", key, document.num_layers, document.num_kv_heads,
+                       document.head_size, *geometry)
+            return None
+        self._documents[key] = (document, signature)
+        if len(self._documents) > 1024:
+            self._documents.popitem(last=False)
+        return document
+
+    def _match(self, request):
+        """The document ``request`` loads (None: prefill it), decided once per request."""
+
+        if request.request_id in self._matches:
+            return self._matches[request.request_id]
+        params = request.kv_transfer_params or {}
+        key, document = params.get("document"), None
+        if "inject" in params or "capture" in params:
+            self._skip("inject", "request %s: with a document store only {'document': key} "
+                       "loads (inject and capture need the in-process STORE)", request.request_id)
+        elif key is not None and not isinstance(key, str):
+            self._skip("invalid", "request %s: document key %r is not a string",
+                       request.request_id, key)
+        elif key is not None:
+            found = self._document(key)
+            prompt = request.prompt_token_ids or []
+            if found is None:
+                pass
+            elif tuple(prompt[:found.num_tokens]) != found.prompt_token_ids:
+                self._skip("prefix", "request %s names document %r but its prompt does not "
+                           "start with the document's %d tokens", request.request_id, key,
+                           found.num_tokens)
+            elif not (request.cache_salt == key
+                      or str(request.cache_salt or "").startswith(key + ":")):
+                self._skip("salt", "request %s names document %r but its cache_salt is not the "
+                           "key (or the key + ':' + anything): vLLM caches the loaded blocks "
+                           "under the prompt's tokens and salt", request.request_id, key)
+            else:
+                document = found
+        self._matches[request.request_id] = document
+        return document
+
+    @staticmethod
+    def _document_tokens(request, document):
+        # vLLM computes at least the last prompt token itself (its logits).
+        return min(document.num_tokens, request.num_prompt_tokens - 1)
+
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         params = request.kv_transfer_params or {}
+        if self._store is not None:
+            if num_external_tokens > 0:
+                document = self._matches[request.request_id]
+                end = self._document_tokens(request, document)
+                self._pending[request.request_id] = {
+                    "document": document.key, "id": document.id,
+                    "start": end - num_external_tokens,
+                    "tokens": end, "num_tokens": document.num_tokens,
+                    "dtype": str(document.dtype).removeprefix("torch.")}
+            return
         if num_external_tokens > 0:
             # Tokens before ``start`` came from vLLM's own prefix cache: not reloaded.
             start = int(params["tokens"]) - num_external_tokens
@@ -102,8 +264,7 @@ class TranslatedKVConnector(KVConnectorBase_V1):
             block_ids = tuple(list(ids) for ids in request.block_ids)
             params = self._pending.pop(request.req_id, None)
             if params is not None:
-                start = int(params.get("start", 0))
-                meta.loads.append((params["inject"], start, int(params["tokens"]), block_ids))
+                self._queue_load(meta, params, block_ids)
             name = self._captures.pop(request.req_id, None)
             if name is not None:
                 tokens = len(request.prompt_token_ids)
@@ -127,8 +288,21 @@ class TranslatedKVConnector(KVConnectorBase_V1):
                 continue
             params = self._pending.pop(req_id)
             block_ids = tuple(list(ids) for ids in cached.new_block_ids[index])
-            start = int(params.get("start", 0))
-            meta.loads.append((params["inject"], start, int(params["tokens"]), block_ids))
+            self._queue_load(meta, params, block_ids)
+
+    @staticmethod
+    def _queue_load(meta, params, block_ids):
+        start, tokens = int(params.get("start", 0)), int(params["tokens"])
+        if "document" in params:
+            meta.documents.append((params["document"], params["id"], start, tokens,
+                                   params["num_tokens"], params["dtype"], block_ids))
+        else:
+            meta.loads.append((params["inject"], start, tokens, block_ids))
+
+    def request_finished(self, request, block_ids):
+        if self._store is not None:
+            self._matches.pop(request.request_id, None)
+        return False, None
 
     # Worker side.
     def register_kv_caches(self, kv_caches):
@@ -295,6 +469,80 @@ class TranslatedKVConnector(KVConnectorBase_V1):
                     ssm[block] = prefix["ssm"][layer].to(device).transpose(-1, -2).to(ssm.dtype)
                 else:
                     raise KeyError(f"{name}: no K/V or state for layer {layer}")
+        for key, document_id, start, end, num_tokens, dtype, block_ids in (
+                self._get_connector_metadata().documents):
+            try:
+                self._load_document(key, document_id, start, end, num_tokens,
+                                    documents.DTYPES[dtype], block_ids)
+            except Exception:
+                # The request alone fails (or is recomputed), per kv_load_failure_policy; only
+                # the blocks this load writes are reported: earlier ones may be shared hits.
+                logger.exception("loading document %r failed", key)
+                size = self._group_block_size.get(0, self._block_size)
+                self._failed_blocks.update(block_ids[0][start // size:-(-end // size)])
+
+    def _load_document(self, key, document_id, start, end, num_tokens, dtype, block_ids):
+        """Write tokens ``[start, end)`` of the published document ``key`` into ``block_ids``:
+        this rank's KV heads of every layer, read through pinned buffers and written by the
+        attention backend (``_write_kv``)."""
+
+        from vllm.distributed.parallel_state import (
+            get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size)
+
+        descriptor, data_start, header = documents.open_kv(self._store, key)
+        staged = None
+        try:
+            # The scheduler checked meta.json; the file must be that publish and hold exactly
+            # what it says.
+            if (header.get("__metadata__") or {}).get("id") != document_id:
+                raise ValueError(f"{key} was published again after the scheduler checked it")
+            shape = [2, self._num_kv_heads, num_tokens, self._head_size]
+            names = set(header) - {"__metadata__"}
+            if names != {f"layers.{index}" for index in range(self._num_layers)}:
+                raise ValueError(f"{key}: kv.safetensors holds {len(names)} entries, not this "
+                                 f"model's {self._num_layers} layers")
+            for name in names:
+                documents.check_layer(header[name], shape, dtype)
+            if not self._caches:
+                return
+            rank = get_tensor_model_parallel_rank()
+            world = get_tensor_model_parallel_world_size()
+            if self._reader is None:
+                self._reader = documents.StagedReader()
+            plans, pieces = [], []
+            for layer in self._caches:
+                attention = self._static[self._layer_names[layer]]
+                heads = documents.local_kv_heads(
+                    self._num_kv_heads, attention.num_kv_heads, rank, world)
+                ranges = documents.layer_ranges(
+                    header[f"layers.{layer}"], data_start, heads, start, end)
+                layer_pieces = documents.split_ranges(ranges, self._reader.chunk_bytes)
+                plans.append((layer, len(heads), sum(size for _, size in ranges),
+                              len(layer_pieces)))
+                pieces += layer_pieces
+            device = next(iter(self._caches.values())).device
+            positions, _, _, slots = self._slots(plans[0][0], block_ids, start, end, device)
+            if len(positions) != end - start:
+                raise ValueError(f"{key}: the request's blocks do not hold every token")
+            staged = self._reader.read(descriptor, pieces)
+            for layer, heads, nbytes, count in plans:
+                kv, position = torch.empty(nbytes, dtype=torch.uint8, device=device), 0
+                for _ in range(count):
+                    buffer, piece = next(staged)
+                    kv[position:position + piece.numel()].copy_(piece, non_blocking=True)
+                    self._reader.release(buffer)
+                    position += piece.numel()
+                # [2, heads, tokens, head_dim] on disk; _write_kv takes [2, tokens, heads, dim].
+                kv = kv.view(dtype).view(2, heads, end - start, self._head_size)
+                self._write_kv(layer, kv.transpose(1, 2), slots)
+        finally:
+            if staged is not None:
+                staged.close()
+            os.close(descriptor)
+
+    def get_block_ids_with_load_errors(self):
+        failed, self._failed_blocks = self._failed_blocks, set()
+        return failed
 
     def wait_for_layer_load(self, layer_name):
         return
@@ -330,9 +578,50 @@ try:  # vLLM's hybrid allocator (separate block tables per attention type)
         Qwen 3.5 targets)."""
 
         def request_finished_all_groups(self, request, block_ids):
-            return False, None
+            return self.request_finished(request, block_ids)
 except ImportError:  # older vLLM
     pass
+
+
+def _keeps_every_token(group):
+    """Whether a KV cache group is plain full attention (no MLA, sliding window or state)."""
+
+    specs = getattr(group, "kv_cache_specs", None) or {None: group.kv_cache_spec}
+    if any("MLA" in type(spec).__name__ for spec in specs.values()):
+        return False
+    manager = getattr(getattr(group, "manager_config", None), "manager_cls", None)
+    if manager is not None:  # newer vLLM: the allocation policy names the manager
+        return manager.__name__ == "FullAttentionManager"
+    return all(type(spec).__name__ == "FullAttentionSpec" for spec in specs.values())
+
+
+def served_model(model_config, extra=None):
+    """``(Hugging Face id, revision)`` a document must have been published for to load into
+    this engine: ``extra["model"]`` / ``extra["revision"]`` when given, else the served model
+    and the commit vLLM loaded. A Hugging Face cache snapshot folder names both; a branch or
+    tag is looked up in the Hugging Face cache (None when it is not cached)."""
+
+    extra = extra or {}
+    model = extra.get("model") or str(model_config.model)
+    revision = extra.get("revision") or getattr(model_config, "revision", None)
+    # vLLM main resolves the revision once: a str ("main") whose .resolved is the commit.
+    revision = getattr(revision, "resolved", None) or revision
+    revision = None if revision is None else str(revision)
+    if "model" in extra:
+        return model, revision
+    snapshot = re.search(r"models--([^/]+)--([^/]+)/snapshots/([0-9a-f]{40})", model)
+    if snapshot:
+        return f"{snapshot[1]}/{snapshot[2]}", snapshot[3]
+    if os.path.isdir(model) or (revision and re.fullmatch(r"[0-9a-f]{40}", revision)):
+        return model, revision
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(model, "config.json", revision=revision)
+    except Exception:  # not a Hugging Face id
+        cached = None
+    commit = re.search(r"/snapshots/([0-9a-f]{40})/", cached) if isinstance(cached, str) else None
+    return model, commit[1] if commit else revision
 
 
 # ---- Cross-model connector ---------------------------------------------------------------------
