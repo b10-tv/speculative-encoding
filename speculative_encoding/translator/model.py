@@ -491,7 +491,7 @@ class Layout:
         self.rope = rope_tables(positions, head)
         self.cross_plan = self.memory_rope = None
         if limits is not None:
-            last = torch.as_tensor(limits).cpu().long() - 1
+            last = torch.as_tensor(limits, dtype=torch.long) - 1
             self.cross_plan = WindowPlan(last, key_tokens=memory_tokens,
                 window=config.window, query_streams=streams,
                 key_streams=memory_streams, chunk=chunk, device=device)

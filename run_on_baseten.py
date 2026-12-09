@@ -20,7 +20,7 @@ PASSED = ("SOURCE", "TARGET", "DOCUMENT", "DOCUMENT_URL", "DOCUMENT_CHARS", "QUE
 training_project = TrainingProject(
     name=os.environ.get("PROJECT", "speculative-encoding"),
     job=TrainingJob(
-        image=Image(base_image="pytorch/pytorch:2.7.0-cuda12.8-cudnn9-devel"),  # Python and nvcc; uv brings Torch 2.11
+        image=Image(base_image="pytorch/pytorch:2.9.1-cuda13.0-cudnn9-devel"),  # Python and nvcc; uv brings Torch 2.11
         compute=Compute(
             node_count=1,
             accelerator=AcceleratorSpec(accelerator=os.environ.get("ACCELERATOR", "H100"), count=1),

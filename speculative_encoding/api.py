@@ -515,10 +515,10 @@ class SpeculativeEncoder:
         if device.type == "cuda" and self.level >= 5:
             from speculative_encoding.translator import fast_inference
 
-            # The paper runs kept tiled attention off for Ministral 3 targets (it faulted on
-            # some 128k shapes); switching recompiles, so only when it changes.
-            fast_inference.set_tiled_attention(
-                settings.current().tiled_attention and not self.target_key.startswith("ministral3"))
+            # The paper's original Triton kernel faulted on some 128k Ministral-3 shapes;
+            # our int64-indexed TMA/tiled kernels handle 128k Ministral-3 cleanly, so honor
+            # settings.current().tiled_attention directly.
+            fast_inference.set_tiled_attention(settings.current().tiled_attention)
         doc = se_prompts.document_tensors(sample, source_rows, self.reader, device)
         del source_rows
         try:
@@ -539,35 +539,18 @@ class SpeculativeEncoder:
         if fast_full:
             # Full attention: K/V straight from the frozen projections (no target forward).
             header_kv = self._header(header, "kv")
-            empty = tuple(part[..., :0, :] for part in header_kv)
-            parts = []
-            for first in range(0, states.shape[0], self.write_chunk):
-                last = min(states.shape[0], first + self.write_chunk)
-                with settings.autocast(device):
-                    hidden = head(states[first:last])
-                positions = doc.target_positions[first:last].to(device)
-                parts.append(self.kv_writer.prefix(hidden, positions,
-                                                   header_kv if first == 0 else empty))
-                del hidden
-            full_prefix = torch.cat(parts, dim=2)
-            del parts
+            full_prefix = self.kv_writer.from_states(
+                head, states, doc.target_positions.to(device), header_kv, write_chunk=self.write_chunk)
             # The compressors score questions against an HF cache of the full prefix.
             cache = E.cache_from_prefix(target, full_prefix) if ratios else None
             doc_states = None
         elif fast_hybrid:
-            # Hybrid target: the prefix streamed through the writer (K/V, sliding windows,
-            # gated-delta states; no target forward), one translator chunk per call as the
-            # paper's timing did. The compressors still score against write_prefix's HF cache
-            # (below).
+            # Hybrid target: QR-folded direct-from-states path (skips [T, L, D] materialization
+            # for attention & gated-delta layers and skips sliding rows outside the last window).
             header_hidden, header_positions = self._header(header, "inputs")
-            self.writer.start(header_hidden, header_positions, len(header) + states.shape[0])
-            for first in range(0, states.shape[0], self.chunk):
-                last = min(states.shape[0], first + self.chunk)
-                with settings.autocast(device):
-                    hidden = head(states[first:last])
-                self.writer.add(hidden, doc.target_positions[first:last].to(device))
-                del hidden
-            full_prefix = doc_states = self.writer.finish()
+            full_prefix = doc_states = self.writer.from_states(
+                head, states, doc.target_positions.to(device), header_hidden, header_positions,
+                chunk=self.chunk)
             cache = None
         else:
             doc_ids = torch.tensor(sample.target.doc_ids, device=device)

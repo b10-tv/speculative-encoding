@@ -315,6 +315,7 @@ class HybridWriter:
         out_proj), which the prefix never reads."""
 
         import torch.nn.functional as F
+        from speculative_encoding.translator.hf import _state_tensors
 
         module = self.modules[index]
         hf = sys.modules[type(module).__module__]
@@ -331,13 +332,392 @@ class HybridWriter:
         query = query.reshape(1, tokens, -1, module.head_k_dim)
         key = key.reshape(1, tokens, -1, module.head_k_dim)
         value = value.reshape(1, tokens, -1, module.head_v_dim)
+        if getattr(module, "num_v_heads", 1) // getattr(module, "num_k_heads", 1) > 1:
+            rep = module.num_v_heads // module.num_k_heads
+            query = query.repeat_interleave(rep, dim=2)
+            key = key.repeat_interleave(rep, dim=2)
         beta = module.in_proj_b(x).sigmoid()
         g = -module.A_log.float().exp() * F.softplus(module.in_proj_a(x).float() + module.dt_bias)
-        initial = self.cache.get_recurrent_state(layer, state_idx=0)
+        initial = (
+            self.cache.get_recurrent_state(layer, state_idx=0)
+            if hasattr(self.cache, "get_recurrent_state")
+            else _state_tensors(self.cache.layers[layer], "recurrent_states").get(0)
+        )
         _, state = hf.torch_chunk_gated_delta_rule(
             query, key, value, g=g, beta=beta, initial_state=initial,
             output_final_state=True, use_qk_l2norm_in_kernel=True)
         self.cache.update_recurrent_state(state, layer)
+
+    def from_states(self, head, states, positions, header_hidden, header_positions, chunk=16384):
+        """Fused UnifiedHead + HybridWriter directly from decoder states ``[T, S, d]`` into a
+        served hybrid prefix dict without materializing ``[T, L, D]`` for attention layers
+        (exact QR-folding for full & sliding attention, skipping sliding rows outside the last
+        ``window`` tokens, and exact per-layer fallback for gated-delta / non-standard layers)."""
+
+        total = int(header_positions.numel() if header_hidden is not None else 0) + int(states.shape[0])
+        if (
+            not states.is_cuda
+            or states.requires_grad
+            or self.interface.dtype != torch.bfloat16
+        ):
+            self.start(header_hidden, header_positions, total)
+            for first in range(0, states.shape[0], chunk):
+                last = min(states.shape[0], first + chunk)
+                with D.autocast(states.device):
+                    hidden = head(states[first:last])
+                self.add(hidden, positions[first:last].to(self.device))
+                del hidden
+            return self.finish()
+
+        with torch.no_grad():
+            return self._from_states_fast(head, states, positions, header_hidden, header_positions, chunk)
+
+    def _hybrid_folded_cache(self, head, dtype):
+        ro_ver = None if head.depth_readout is None else (id(head.depth_readout), head.depth_readout._version)
+        key = (
+            id(self), dtype, ro_ver,
+            tuple((m.weight._version, None if m.bias is None else m.bias._version) for m in head.maps),
+            tuple(n.weight._version for n in head.norms),
+        )
+        cached = head.__dict__.get("_folded_hybrid_cache")
+        if cached is not None and head.__dict__.get("_folded_hybrid_key") == key:
+            return cached
+
+        device = self.device
+        ro = None if head.depth_readout is None else head.depth_readout.detach().to(device=device, dtype=torch.float32).contiguous()
+        attn_folded = {}
+        linear_folded = {}
+        probe_cache = {}
+        for index, kind in self.kinds.items():
+            norm = self.norms[index]
+            eps_h = getattr(norm, "eps", getattr(norm, "variance_epsilon", None))
+            if eps_h is None:
+                continue
+            eps_h = float(eps_h)
+            m_layer = head.maps[index]
+            h_norm = head.norms[index]
+            target_width = int(m_layer.out_features)
+            if target_width not in probe_cache:
+                gen = torch.Generator(device=device).manual_seed(0)
+                probe_cache[target_width] = (
+                    torch.ones(1, 1, target_width, device=device, dtype=dtype),
+                    torch.randn(1, 2, target_width, device=device, dtype=dtype, generator=gen),
+                )
+            ones_x, test_x = probe_cache[target_width]
+            # Extract exact effective scale gamma of norm (handles weight, 1+weight for Gemma/Qwen3.5, or unscaled)
+            # and verify norm(test_x) matches standard RMSNorm(test_x, eps_h) * gamma.
+            try:
+                norm_w = (norm(ones_x).float().view(target_width) * (1.0 + eps_h) ** 0.5).contiguous()
+                ref_y = norm(test_x).float()
+                chk_y = (test_x.float() * torch.rsqrt(test_x.float().square().mean(-1, keepdim=True) + eps_h)) * norm_w
+                rel = float((ref_y - chk_y).square().sum() / ref_y.square().sum().clamp_min(1e-24)) ** 0.5
+                if not (rel < 2e-2):
+                    continue
+            except Exception:
+                continue
+
+            gains = h_norm.weight.detach().to(device=device, dtype=torch.float32)
+            w_out = m_layer.weight.detach().to(device=device, dtype=torch.float32)  # [D, d]
+            w_tilde_t = w_out * gains[None, :]  # [D, d]
+            w_tilde = w_tilde_t.transpose(0, 1)  # [d, D]
+            w_scaled = w_tilde * norm_w[None, :]  # [d, D]
+            q_mat, r_mat = torch.linalg.qr(w_tilde_t, mode="reduced")  # Q: [D, r], R: [r, d]
+            r_t = r_mat.transpose(0, 1)  # [d, r]
+            has_bias = m_layer.bias is not None
+            b = m_layer.bias.detach().to(device=device, dtype=torch.float32) if has_bias else None
+            bias_r = perp_sq = b_scaled = None
+            if has_bias:
+                bias_r = (b @ q_mat).contiguous()
+                b_par = bias_r @ q_mat.transpose(0, 1)
+                perp_sq = (b - b_par).square().sum()
+                b_scaled = b * norm_w
+
+            if kind in ("full", "sliding"):
+                attn = self.modules[index]
+                k_proj = attn.k_proj
+                v_proj = getattr(attn, "v_proj", None)
+                if k_proj.bias is not None or (v_proj is not None and v_proj.bias is not None):
+                    continue
+                w_k = k_proj.weight.detach().to(device=device, dtype=torch.float32).transpose(0, 1)  # [D, kv_dim]
+                m_k = w_scaled @ w_k  # [d, kv_dim]
+                bias_k = (b_scaled @ w_k).contiguous() if has_bias else None
+                if v_proj is not None:
+                    w_v = v_proj.weight.detach().to(device=device, dtype=torch.float32).transpose(0, 1)
+                    m_v = w_scaled @ w_v
+                    bias_v = (b_scaled @ w_v).contiguous() if has_bias else None
+                    w_fused = torch.cat((m_k, m_v, r_t), dim=-1).to(dtype).contiguous()
+                else:
+                    bias_v = None
+                    w_fused = torch.cat((m_k, r_t), dim=-1).to(dtype).contiguous()
+                attn_folded[index] = {
+                    "w_fused": w_fused,
+                    "has_v": v_proj is not None,
+                    "kv_dim": int(w_k.shape[-1]),
+                    "head_dim": int(attn.head_dim),
+                    "r_dim": int(r_t.shape[-1]),
+                    "target_width": target_width,
+                    "eps_h": eps_h,
+                    "head_eps": float(h_norm.eps),
+                    "bias_r": bias_r,
+                    "bias_k": bias_k,
+                    "bias_v": bias_v,
+                    "perp_sq": perp_sq,
+                }
+            elif kind == "linear" and not D.current().gdn_full_module:
+                mod = self.modules[index]
+                if (
+                    hasattr(mod, "in_proj_qkv")
+                    and hasattr(mod, "in_proj_a")
+                    and hasattr(mod, "in_proj_b")
+                    and mod.in_proj_qkv.bias is None
+                    and mod.in_proj_a.bias is None
+                    and mod.in_proj_b.bias is None
+                ):
+                    w_qkv = mod.in_proj_qkv.weight.detach().to(device=device, dtype=torch.float32).transpose(0, 1)
+                    w_a = mod.in_proj_a.weight.detach().to(device=device, dtype=torch.float32).transpose(0, 1)
+                    w_b = mod.in_proj_b.weight.detach().to(device=device, dtype=torch.float32).transpose(0, 1)
+                    m_qkv = w_scaled @ w_qkv
+                    m_a = w_scaled @ w_a
+                    m_b = w_scaled @ w_b
+                    w_fused = torch.cat((m_qkv, m_a, m_b, r_t), dim=-1).to(dtype).contiguous()
+                    linear_folded[index] = {
+                        "w_fused": w_fused,
+                        "qkv_dim": int(w_qkv.shape[-1]),
+                        "a_dim": int(w_a.shape[-1]),
+                        "b_dim": int(w_b.shape[-1]),
+                        "r_dim": int(r_t.shape[-1]),
+                        "target_width": target_width,
+                        "eps_h": eps_h,
+                        "head_eps": float(h_norm.eps),
+                        "bias_r": bias_r,
+                        "bias_qkv": (b_scaled @ w_qkv).contiguous() if has_bias else None,
+                        "bias_a": (b_scaled @ w_a).contiguous() if has_bias else None,
+                        "bias_b": (b_scaled @ w_b).contiguous() if has_bias else None,
+                        "perp_sq": perp_sq,
+                    }
+
+        # Group folded layers by (kind, proj_width) for batched torch.bmm
+        bmm_groups = {}
+        for index, info in attn_folded.items():
+            gkey = (self.kinds[index], int(info["w_fused"].shape[-1]))
+            bmm_groups.setdefault(gkey, []).append(index)
+        for index, info in linear_folded.items():
+            gkey = ("linear", int(info["w_fused"].shape[-1]))
+            bmm_groups.setdefault(gkey, []).append(index)
+        stacked_groups = []
+        for (gkind, _), indices in bmm_groups.items():
+            src_map = linear_folded if gkind == "linear" else attn_folded
+            w_stack = torch.stack([src_map[i]["w_fused"] for i in indices]).contiguous()
+            idx_t = torch.tensor(indices, device=device, dtype=torch.long)
+            stacked_groups.append((gkind, indices, idx_t, w_stack))
+
+        result = {
+            "readout": ro,
+            "layers": len(head.maps),
+            "head_eps": float(head.norms[0].eps),
+            "attn_folded": attn_folded,
+            "linear_folded": linear_folded,
+            "stacked_groups": stacked_groups,
+        }
+        head.__dict__["_folded_hybrid_cache"] = result
+        head.__dict__["_folded_hybrid_key"] = key
+        return result
+
+    def _from_states_fast(self, head, states, positions, header_hidden, header_positions, chunk=16384):
+        import torch.nn.functional as F
+        from speculative_encoding.translator.hf import _state_tensors
+        from speculative_encoding.translator.kernels import depth_readout_unit_rms
+
+        dtype = self.interface.dtype
+        device = self.device
+        T = int(states.shape[0])
+        h_len = int(header_hidden.shape[0]) if (header_hidden is not None and header_hidden.shape[0]) else 0
+        total = h_len + T
+        positions = positions.to(device)
+        folded = self._hybrid_folded_cache(head, dtype)
+        attn_folded = folded["attn_folded"]
+        linear_folded = folded["linear_folded"]
+
+        out = {"tokens": total, "kv": {}, "kv_first": {}, "conv": {}, "ssm": {}}
+        parts = {index: [] for index, kind in self.kinds.items() if kind != "linear"}
+        cache = self.interface.new_cache()
+
+        # 1. Process header through standard norms/modules (tiny: typically 3..32 tokens)
+        if h_len > 0:
+            self.total, self.seen, self.parts, self.cache = total, 0, parts, cache
+            self.add(header_hidden.to(device), header_positions.to(device))
+
+        # 2. Process document states in chunks without materializing [T, L, D] for folded layers
+        seen = h_len
+        unfolded_layers = [
+            idx for idx, kind in self.kinds.items()
+            if idx not in attn_folded and idx not in linear_folded
+        ]
+        for first in range(0, T, chunk):
+            last = min(T, first + chunk)
+            n = last - first
+            keep = max(0, total - self.window - seen) if self.window else 0
+            pos_chunk = positions[first:last]
+            u_all = depth_readout_unit_rms(
+                states[first:last].to(dtype), folded["readout"], folded["layers"], folded["head_eps"]
+            )  # [L, n, d]
+
+            # Precompute RoPE tables once per layer type for this chunk
+            rope_cache = {}
+            def get_rope(layer_type, pos_slice):
+                rkey = (layer_type, int(pos_slice.data_ptr()), int(pos_slice.numel()))
+                if rkey not in rope_cache:
+                    if self._rotary_typed:
+                        rope_cache[rkey] = self.rotary(u_all[:1], pos_slice.view(1, -1), layer_type)
+                    else:
+                        rope_cache[rkey] = self.rotary(u_all[:1], pos_slice.view(1, -1))
+                return rope_cache[rkey]
+
+            # Batched torch.bmm per (kind, proj_width) group — skips sliding groups entirely outside the window!
+            proj_by_layer = {}
+            for gkind, indices, idx_t, w_stack in folded["stacked_groups"]:
+                if gkind == "sliding":
+                    if keep >= n:
+                        continue
+                    u_grp = u_all.index_select(0, idx_t)[:, keep:, :]
+                else:
+                    u_grp = u_all.index_select(0, idx_t)
+                if u_grp.shape[1] == 0:
+                    continue
+                proj_grp = torch.bmm(u_grp, w_stack)
+                for pos_i, layer_idx in enumerate(indices):
+                    proj_by_layer[layer_idx] = proj_grp[pos_i]
+
+            for index, kind in self.kinds.items():
+                if kind == "sliding" and keep >= n:
+                    continue
+                if index in attn_folded:
+                    info = attn_folded[index]
+                    rows = slice(keep, None) if kind == "sliding" else slice(None)
+                    pos_l = pos_chunk[rows]
+                    proj = proj_by_layer.get(index)
+                    if proj is None or proj.shape[0] == 0:
+                        continue
+                    m = int(proj.shape[0])
+                    kv_dim = info["kv_dim"]
+                    r_dim = info["r_dim"]
+                    if info["has_v"]:
+                        k_raw = proj[:, :kv_dim]
+                        v_raw = proj[:, kv_dim:2 * kv_dim]
+                        r_val = proj[:, 2 * kv_dim:2 * kv_dim + r_dim].float()
+                    else:
+                        k_raw = proj[:, :kv_dim]
+                        v_raw = k_raw
+                        r_val = proj[:, kv_dim:kv_dim + r_dim].float()
+                    if info["bias_r"] is not None:
+                        r_val = r_val + info["bias_r"]
+                        sq = r_val.square().sum(dim=-1, keepdim=True) + info["perp_sq"]
+                    else:
+                        sq = r_val.square().sum(dim=-1, keepdim=True)
+                    inv_rms = torch.rsqrt(sq / float(info["target_width"]) + info["eps_h"])
+                    if info["bias_k"] is not None:
+                        k_raw = k_raw.float() + info["bias_k"]
+                    else:
+                        k_raw = k_raw.float()
+                    keys = (k_raw * inv_rms).to(dtype).view(1, m, -1, info["head_dim"])
+                    if info["has_v"]:
+                        v_f = v_raw.float() + info["bias_v"] if info["bias_v"] is not None else v_raw.float()
+                        values = (v_f * inv_rms).to(dtype).view(1, m, -1, info["head_dim"])
+                    else:
+                        values = keys
+                    attn = self.modules[index]
+                    keys = attn.k_norm(keys) if hasattr(attn, "k_norm") else keys
+                    values = attn.v_norm(values) if hasattr(attn, "v_norm") else values
+                    ltype = "sliding_attention" if kind == "sliding" else "full_attention"
+                    cos, sin = get_rope(ltype, pos_l)
+                    if self._apply_pair:
+                        keys = keys.transpose(1, 2)
+                        _, keys = self._apply(keys, keys, cos, sin)
+                        keys = keys.transpose(1, 2)
+                    else:
+                        keys = self._apply(keys, cos, sin, unsqueeze_dim=2)
+                    parts[index].append(torch.stack((keys[0], values[0])))
+                elif index in linear_folded:
+                    info = linear_folded[index]
+                    proj = proj_by_layer[index]
+                    qd, ad, bd, rd = info["qkv_dim"], info["a_dim"], info["b_dim"], info["r_dim"]
+                    qkv_raw = proj[:, :qd]
+                    a_raw = proj[:, qd:qd + ad]
+                    b_raw = proj[:, qd + ad:qd + ad + bd]
+                    r_val = proj[:, qd + ad + bd:qd + ad + bd + rd].float()
+                    if info["bias_r"] is not None:
+                        r_val = r_val + info["bias_r"]
+                        sq = r_val.square().sum(dim=-1, keepdim=True) + info["perp_sq"]
+                    else:
+                        sq = r_val.square().sum(dim=-1, keepdim=True)
+                    inv_rms = torch.rsqrt(sq / float(info["target_width"]) + info["eps_h"])
+                    qkv_f = qkv_raw.float() + info["bias_qkv"] if info["bias_qkv"] is not None else qkv_raw.float()
+                    a_f = a_raw.float() + info["bias_a"] if info["bias_a"] is not None else a_raw.float()
+                    b_f = b_raw.float() + info["bias_b"] if info["bias_b"] is not None else b_raw.float()
+                    mixed = (qkv_f * inv_rms).to(dtype).unsqueeze(0).transpose(1, 2)
+                    a_val = (a_f * inv_rms).unsqueeze(0)
+                    b_val = (b_f * inv_rms).to(dtype).unsqueeze(0)
+                    mod = self.modules[index]
+                    hf = sys.modules[type(mod).__module__]
+                    layer_idx = mod.layer_idx
+                    mixed = cache.update_conv_state(mixed, layer_idx, conv_kernel_size=mod.conv_kernel_size)
+                    mixed = hf.causal_conv1d_fn(
+                        mixed, mod.conv1d.weight.squeeze(1), mod.conv1d.bias, activation=mod.activation
+                    )
+                    mixed = mixed[:, :, -n:].transpose(1, 2)
+                    q, k, v = torch.split(mixed, [mod.key_dim, mod.key_dim, mod.value_dim], dim=-1)
+                    q = q.reshape(1, n, -1, mod.head_k_dim)
+                    k = k.reshape(1, n, -1, mod.head_k_dim)
+                    v = v.reshape(1, n, -1, mod.head_v_dim)
+                    if getattr(mod, "num_v_heads", 1) // getattr(mod, "num_k_heads", 1) > 1:
+                        rep = mod.num_v_heads // mod.num_k_heads
+                        q = q.repeat_interleave(rep, dim=2)
+                        k = k.repeat_interleave(rep, dim=2)
+                    beta = b_val.sigmoid()
+                    g = -mod.A_log.float().exp() * F.softplus(a_val.float() + mod.dt_bias)
+                    initial = (
+                        cache.get_recurrent_state(layer_idx, state_idx=0)
+                        if hasattr(cache, "get_recurrent_state")
+                        else _state_tensors(cache.layers[layer_idx], "recurrent_states").get(0)
+                    )
+                    _, state = hf.torch_chunk_gated_delta_rule(
+                        q, k, v, g=g, beta=beta, initial_state=initial,
+                        output_final_state=True, use_qk_l2norm_in_kernel=True,
+                    )
+                    cache.update_recurrent_state(state, layer_idx)
+
+            # Fallback for any unfolded layers (non-standard norm / biased projections / gdn_full_module)
+            if unfolded_layers:
+                for index in unfolded_layers:
+                    kind = self.kinds[index]
+                    if kind == "sliding" and keep >= n:
+                        continue
+                    rows = slice(keep, None) if kind == "sliding" else slice(None)
+                    u_l = u_all[index, rows]
+                    h_norm = head.norms[index]
+                    h_l = head.maps[index]((u_l * h_norm.weight.to(dtype)).to(head.maps[index].weight.dtype))
+                    x = self.norms[index](h_l.to(dtype).unsqueeze(0))
+                    if kind == "linear" and D.current().gdn_full_module:
+                        self.modules[index](hidden_states=x, cache_params=cache)
+                    elif kind == "linear":
+                        self.cache = cache
+                        self._linear_state(index, x)
+                    else:
+                        keys, values = self._layer_kv(index, x, pos_chunk[rows])
+                        parts[index].append(torch.stack((keys, values)))
+            seen += n
+
+        for index, p_list in parts.items():
+            kv = torch.cat(p_list, dim=1)
+            if self.kinds[index] == "sliding" and self.window:
+                kv = kv[:, -self.window:]
+            out["kv"][index], out["kv_first"][index] = kv, total - kv.shape[1]
+        for index, kind in self.kinds.items():
+            if kind == "linear":
+                layer = cache.layers[index]
+                out["conv"][index] = _state_tensors(layer, "conv_states")[0][0]
+                out["ssm"][index] = _state_tensors(layer, "recurrent_states")[0][0]
+        return out
 
     def finish(self):
         """The served dict (``prefix_from_cache``'s layout) of the prefix streamed so far."""
@@ -423,12 +803,299 @@ class KVWriter:
     Build it with ``kv_writer`` (``None`` for targets it does not cover)."""
 
     def __init__(self, interface, stacked, level):
-        self.interface, self.stacked = interface, stacked
+        self.interface, self.stacked, self.level = interface, stacked, level
         self.project = project_kv
+        self._folded_cache = {}
+        self._epi_stream = None
         if level >= 3:
             from speculative_encoding.translator import fast_inference
 
             self.project = fast_inference._compiled(project_kv)
+
+    def _folded_head(self, head, dtype):
+        ro_ver = None if head.depth_readout is None else (id(head.depth_readout), head.depth_readout._version)
+        key = (
+            id(self.stacked["k"]), self.stacked["k"]._version,
+            dtype, ro_ver,
+            tuple((m.weight._version, None if m.bias is None else m.bias._version) for m in head.maps),
+            tuple(n.weight._version for n in head.norms),
+        )
+        if head.__dict__.get("_folded_kv_key") == key:
+            return head.__dict__["_folded_kv_cache"]
+        device = self.stacked["k"].device
+        L = len(head.maps)
+        d = head.maps[0].in_features
+        D = head.maps[0].out_features
+        kv_dim = self.stacked["k"].shape[-1]
+        r_dim = min(D, d)
+        gains = torch.stack([n.weight.detach() for n in head.norms]).to(device=device, dtype=torch.float32)
+        w_out = torch.stack([m.weight.detach() for m in head.maps]).to(device=device, dtype=torch.float32)
+        # Fold head.norms[l].weight into W_out_l: [L, D, d]
+        w_tilde_t = w_out * gains[:, None, :]
+        w_tilde = w_tilde_t.transpose(1, 2)
+        norm_h = self.stacked["norm"].detach().to(device=device, dtype=torch.float32)
+        w_k = self.stacked["k"].detach().to(device=device, dtype=torch.float32)
+        w_v = self.stacked["v"].detach().to(device=device, dtype=torch.float32)
+        w_scaled = w_tilde * norm_h[:, None, :]
+        m_k = torch.bmm(w_scaled, w_k)
+        m_v = torch.bmm(w_scaled, w_v)
+        # Thin QR of w_tilde_t [L, D, d]: ||u @ w_tilde||^2 == ||u @ R^T||^2
+        q_mat, r_mat = torch.linalg.qr(w_tilde_t, mode="reduced")
+        r_t = r_mat.transpose(1, 2)
+        w_fused_f32 = torch.cat((m_k, m_v, r_t), dim=-1)
+        w_fused = w_fused_f32.to(dtype).contiguous()
+        w_fused_fp8 = w_fused_sc = u_sc_fp8 = None
+        if device.type == "cuda" and torch.cuda.get_device_capability(device) >= (8, 9):
+            w_fused_t = w_fused_f32.transpose(1, 2).contiguous()
+            w_amax = w_fused_t.abs().amax()
+            w_fused_sc = (w_amax / 448.0).clamp(min=1e-12).reshape(1).contiguous()
+            w_fused_fp8 = (w_fused_t / w_fused_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            u_sc_fp8 = torch.tensor([0.03125], device=device, dtype=torch.float32)
+        has_bias = head.maps[0].bias is not None
+        bias_r = bias_k = bias_v = perp_sq = None
+        if has_bias:
+            b = torch.stack([m.bias.detach() for m in head.maps]).to(device=device, dtype=torch.float32)
+            bias_r = torch.bmm(b[:, None, :], q_mat).squeeze(1).contiguous()
+            b_par = torch.bmm(bias_r[:, None, :], q_mat.transpose(1, 2)).squeeze(1)
+            perp_sq = (b - b_par).square().sum(dim=-1).contiguous()
+            b_scaled = (b * norm_h)[:, None, :]
+            bias_k = torch.bmm(b_scaled, w_k).squeeze(1).contiguous()
+            bias_v = torch.bmm(b_scaled, w_v).squeeze(1).contiguous()
+        ro = None if head.depth_readout is None else head.depth_readout.detach().to(device=device, dtype=torch.float32).contiguous()
+        cached = {
+            "w_fused": w_fused,
+            "w_fused_fp8": w_fused_fp8,
+            "w_fused_sc": w_fused_sc,
+            "u_sc_fp8": u_sc_fp8,
+            "readout": ro,
+            "layers": L,
+            "target_width": D,
+            "r_dim": r_dim,
+            "kv_heads": kv_dim // int(self.stacked["head_dim"]),
+            "head_dim": int(self.stacked["head_dim"]),
+            "head_eps": float(head.norms[0].eps),
+            "bias_r": bias_r,
+            "bias_k": bias_k,
+            "bias_v": bias_v,
+            "perp_sq": perp_sq,
+        }
+        head.__dict__["_folded_kv_cache"] = cached
+        head.__dict__["_folded_kv_key"] = key
+        return cached
+
+    def from_states(self, head, states, positions, header, write_chunk=16384):
+        """Fused UnifiedHead + KVWriter directly from decoder states ``[T, S, d]`` into
+        ``[layers, 2, header + T, kv_heads, head_dim]`` without materializing ``[T, L, D]``."""
+
+        if (
+            self.level < 3
+            or not states.is_cuda
+            or states.requires_grad
+            or self.interface.dtype != torch.bfloat16
+        ):
+            empty = tuple(part[..., :0, :] for part in header)
+            parts = []
+            for first in range(0, states.shape[0], write_chunk):
+                last = min(states.shape[0], first + write_chunk)
+                with D.autocast(states.device):
+                    hidden = head(states[first:last])
+                parts.append(self.prefix(hidden, positions[first:last], header if first == 0 else empty))
+                del hidden
+            return torch.cat(parts, dim=2)
+
+        from speculative_encoding.translator.kernels import depth_readout_unit_rms, kv_epilogue_rope_store
+
+        with torch.no_grad():
+            dtype = self.interface.dtype
+            folded = self._folded_head(head, dtype)
+            header_keys, header_values = header
+            L = folded["layers"]
+            T = int(states.shape[0])
+            H = int(header_keys.shape[-2])
+            kv_heads, head_dim = folded["kv_heads"], folded["head_dim"]
+            out = torch.empty((L, 2, H + T, kv_heads, head_dim), device=states.device, dtype=header_keys.dtype)
+            if H > 0:
+                out[:, 0, :H].copy_(header_keys[:, 0].transpose(1, 2))
+                out[:, 1, :H].copy_(header_values[:, 0].transpose(1, 2))
+            if T == 0:
+                return out
+            rotary = self.interface.decoder.rotary_emb
+            cos_all = sin_all = None
+            inv_freq = getattr(rotary, "inv_freq", None)
+            if (
+                inv_freq is not None
+                and inv_freq.is_cuda
+                and inv_freq.ndim == 1
+                and inv_freq.numel() * 2 == head_dim
+                and getattr(rotary, "rope_type", "default") != "dynamic"
+                and positions.is_cuda
+                and positions.dtype == torch.int64
+            ):
+                from speculative_encoding.translator._cuda_ops import get_ops, pdl_enabled
+
+                ops = get_ops()
+                if ops is not None:
+                    cos_all = torch.empty((T, head_dim), device=states.device, dtype=torch.float32)
+                    sin_all = torch.empty((T, head_dim), device=states.device, dtype=torch.float32)
+                    ops.rope_inv_freq_full_cuda(
+                        positions.contiguous(),
+                        inv_freq.detach().to(torch.float32).contiguous(),
+                        cos_all,
+                        sin_all,
+                        float(getattr(rotary, "attention_scaling", 1.0)),
+                        pdl_enabled(states.device),
+                    )
+            if cos_all is None:
+                cos_all, sin_all = rotary(out, positions.view(1, -1))
+                cos_all = cos_all[0].to(torch.float32).contiguous()
+                sin_all = sin_all[0].to(torch.float32).contiguous()
+            from speculative_encoding.translator import fast_inference as FI
+
+            w_fused = folded["w_fused"]
+            fp8_ops = None
+            use_fp8_kv = (
+                FI._use_fp8_kv(states.device)
+                and folded["w_fused_fp8"] is not None
+                and folded["w_fused_fp8"].shape[1] % 16 == 0
+                and folded["readout"] is not None
+                and states.shape[-1] == 768
+                and states.shape[1] <= 16
+            )
+            if use_fp8_kv:
+                from speculative_encoding.translator._cuda_ops_fp8 import get_fp8_ops, pdl_enabled as fp8_pdl
+
+                fp8_ops = get_fp8_ops()
+                if fp8_ops is None:
+                    use_fp8_kv = False
+            if use_fp8_kv:
+                use_pdl = fp8_pdl(states.device)
+                fp8_fast_accum = torch.cuda.get_device_capability(states.device)[0] >= 10
+                n_out = int(w_fused.shape[-1])
+                step = min(int(write_chunk), 4096)
+                st_c = states.to(dtype).contiguous()
+                k_norm = self.stacked["k_norm"]
+                k_norm_bf16 = k_norm.to(torch.bfloat16).contiguous() if k_norm is not None else None
+
+                def _run_fp8_epi(p_in, c_in, s_in, h_off):
+                    kv_epilogue_rope_store(
+                        p_in, c_in, s_in, out, h_off, kv_heads, head_dim,
+                        folded["r_dim"], folded["target_width"], self.stacked["eps"],
+                        k_norm=k_norm_bf16, eps_k=self.stacked["k_eps"],
+                        bias_r=folded["bias_r"], bias_k=folded["bias_k"],
+                        bias_v=folded["bias_v"], perp_sq=folded["perp_sq"],
+                    )
+
+                if T <= step or torch.cuda.is_current_stream_capturing():
+                    u_fp8 = torch.empty((L, T, 768), device=states.device, dtype=torch.float8_e4m3fn)
+                    fp8_ops.depth_readout_unit_rms_fp8_s(
+                        st_c, folded["readout"], u_fp8, folded["head_eps"], 32.0, use_pdl
+                    )
+                    proj = torch.empty((L, T, n_out), device=states.device, dtype=dtype)
+                    fp8_ops.cublaslt_fp8_bmm_s(
+                        u_fp8, folded["w_fused_fp8"], folded["u_sc_fp8"], folded["w_fused_sc"], proj, fp8_fast_accum
+                    )
+                    _run_fp8_epi(proj, cos_all, sin_all, H)
+                    return out
+                main_stream = torch.cuda.current_stream(states.device)
+                if self._epi_stream is None:
+                    self._epi_stream = torch.cuda.Stream(device=states.device)
+                epi_stream = self._epi_stream
+                epi_stream.wait_stream(main_stream)
+                u_buf = torch.empty((L, step, 768), device=states.device, dtype=torch.float8_e4m3fn)
+                proj_bufs = (
+                    torch.empty((L, step, n_out), device=states.device, dtype=dtype),
+                    torch.empty((L, step, n_out), device=states.device, dtype=dtype),
+                )
+                evs_proj = [torch.cuda.Event(), torch.cuda.Event()]
+                evs_done = [torch.cuda.Event(), torch.cuda.Event()]
+                for ci, first in enumerate(range(0, T, step)):
+                    last = min(T, first + step)
+                    t_cur = last - first
+                    slot = ci & 1
+                    if ci >= 2:
+                        main_stream.wait_event(evs_done[slot])
+                    u_cur = u_buf if t_cur == step else u_buf.view(-1)[: L * t_cur * 768].view(L, t_cur, 768)
+                    proj_cur = proj_bufs[slot] if t_cur == step else proj_bufs[slot].view(-1)[: L * t_cur * n_out].view(L, t_cur, n_out)
+                    fp8_ops.depth_readout_unit_rms_fp8_s(
+                        st_c[first:last], folded["readout"], u_cur, folded["head_eps"], 32.0, use_pdl
+                    )
+                    fp8_ops.cublaslt_fp8_bmm_s(
+                        u_cur, folded["w_fused_fp8"], folded["u_sc_fp8"], folded["w_fused_sc"], proj_cur, fp8_fast_accum
+                    )
+                    evs_proj[slot].record(main_stream)
+                    with torch.cuda.stream(epi_stream):
+                        epi_stream.wait_event(evs_proj[slot])
+                        _run_fp8_epi(proj_cur, cos_all[first:last], sin_all[first:last], H + first)
+                        evs_done[slot].record(epi_stream)
+                main_stream.wait_stream(epi_stream)
+                out.record_stream(epi_stream)
+                return out
+            step = min(int(write_chunk), 4096)
+            if T <= step or torch.cuda.is_current_stream_capturing():
+                u = depth_readout_unit_rms(states.to(dtype), folded["readout"], L, folded["head_eps"])
+                proj = torch.bmm(u, w_fused)
+                kv_epilogue_rope_store(
+                    proj, cos_all, sin_all, out, H, kv_heads, head_dim,
+                    folded["r_dim"], folded["target_width"], self.stacked["eps"],
+                    k_norm=self.stacked["k_norm"], eps_k=self.stacked["k_eps"],
+                    bias_r=folded["bias_r"], bias_k=folded["bias_k"],
+                    bias_v=folded["bias_v"], perp_sq=folded["perp_sq"],
+                )
+                return out
+
+            # Overlap compute-bound torch.bmm on main_stream with HBM-bound kv_epilogue_rope_store on epi_stream,
+            # reusing preallocated u and double-buffered proj to eliminate per-chunk allocator churn!
+            main_stream = torch.cuda.current_stream(states.device)
+            if self._epi_stream is None:
+                self._epi_stream = torch.cuda.Stream(device=states.device)
+            epi_stream = self._epi_stream
+            epi_stream.wait_stream(main_stream)
+            u_buf = torch.empty((L, step, states.shape[-1]), device=states.device, dtype=dtype)
+            proj_bufs = [
+                torch.empty((L, step, w_fused.shape[-1]), device=states.device, dtype=dtype),
+                torch.empty((L, step, w_fused.shape[-1]), device=states.device, dtype=dtype),
+            ]
+            evs_proj = [torch.cuda.Event(), torch.cuda.Event()]
+            evs_done = [torch.cuda.Event(), torch.cuda.Event()]
+            k_norm = self.stacked["k_norm"]
+            k_norm_bf16 = k_norm.to(torch.bfloat16).contiguous() if k_norm is not None else None
+            for idx, first in enumerate(range(0, T, step)):
+                last = min(T, first + step)
+                n = last - first
+                b = idx & 1
+                if idx >= 2:
+                    main_stream.wait_event(evs_done[b])
+                # Contiguous views of each buffer's start: a [:, :n] slice of a partial last chunk
+                # is strided, which the fused kernels refuse.
+                u = u_buf.view(-1)[: u_buf[0, 0].numel() * L * n].view(L, n, -1)
+                proj = proj_bufs[b].view(-1)[: proj_bufs[b][0, 0].numel() * L * n].view(L, n, -1)
+                depth_readout_unit_rms(states[first:last].to(dtype), folded["readout"], L, folded["head_eps"], out=u)
+                torch.bmm(u, w_fused, out=proj)
+                evs_proj[b].record(main_stream)
+                with torch.cuda.stream(epi_stream):
+                    epi_stream.wait_event(evs_proj[b])
+                    kv_epilogue_rope_store(
+                        proj,
+                        cos_all[first:last],
+                        sin_all[first:last],
+                        out,
+                        H + first,
+                        kv_heads,
+                        head_dim,
+                        folded["r_dim"],
+                        folded["target_width"],
+                        self.stacked["eps"],
+                        k_norm=k_norm_bf16,
+                        eps_k=self.stacked["k_eps"],
+                        bias_r=folded["bias_r"],
+                        bias_k=folded["bias_k"],
+                        bias_v=folded["bias_v"],
+                        perp_sq=folded["perp_sq"],
+                    )
+                    evs_done[b].record(epi_stream)
+            main_stream.wait_stream(epi_stream)
+            out.record_stream(epi_stream)
+            return out
 
     def header(self, header_cache):
         """The header's native K/V ``([layers, 1, kv_heads, tokens, head_dim],) * 2`` from
@@ -766,7 +1433,7 @@ def decode_states(direction, doc, chunk, timings=None, memory=None):
                 timings["decoder_s"] = timings.get("decoder_s", 0.0) + time.perf_counter() - started
             out.append(states[start - first:])
             del part, states
-    return torch.cat(out)
+    return out[0] if len(out) == 1 else torch.cat(out)
 
 
 def encoder_memory(direction, rows, chunk, device):
