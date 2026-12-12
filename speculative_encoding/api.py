@@ -212,12 +212,12 @@ class SpeculativeEncoder:
 
     ``span_window`` / ``compressor_alpha`` (attributes, set before ``encode``): how
     compressed items choose and write their slots. The defaults (1, 1.0) are the released
-    behaviour: independent top-k rows, written by the compressor. ``span_window=w`` keeps
-    runs of ``w`` consecutive rows instead; ``compressor_alpha`` blends the compressor's
-    output with the rows' own states (0 keeps the rows verbatim and skips the compressor).
+    behaviour: independent top-k rows, written by the compressor. ``span_window`` is
+    a positive integer run length. ``compressor_alpha`` in [0, 1] blends the compressor's
+    output with the rows' own translated states (0 skips the compressor forward pass).
     Non-default values are recorded in each compressed item's ``meta``. A
     ``MultiTargetEncoder`` encodes through its per-target views, so set them on
-    ``enc.encoder(target)``."""
+    ``enc.encoder(target)``. They persist when the target is offloaded and reloaded."""
 
     span_window: int = 1
     compressor_alpha: float = 1.0
@@ -418,10 +418,10 @@ class SpeculativeEncoder:
         ``source_rows``: precomputed ``source_rows(document)``; no source model needed.
         ``memory``: a stored ``encode_memory(document)`` of this source, from any encoder
         with this source: no source prefill and no encoder; ``document`` may be omitted.
-        ``return_scores``: each compressed item's meta also gets the scores its slots were
-        selected by, one per target document token: ``True`` the full vector
-        (``selection_scores``), an int ``k`` the top ``k`` (``selection_top``). Slots and
-        prefixes are the same either way.
+        ``return_scores``: each compressed item's meta also gets the per-token scores
+        before window selection: ``True`` the full vector (``selection_scores``), an int
+        ``k`` the top ``k`` (``selection_top``). See ``kept_positions`` for actual slots.
+        Returning scores does not change the prefix.
         ``prefix_device``: where the returned prefixes live: ``"cpu"`` (default; pageable,
         copied through two small pinned staging buffers), ``"pinned"`` (pinned CPU memory, which
         the vLLM connector uploads asynchronously, but which torch keeps cached after the
@@ -745,6 +745,7 @@ class MultiTargetEncoder:
         # The source side (prefill, encoder memory) never touches a target model.
         self._source_view = SpeculativeEncoder._shared(self, targets[0], load_target=False)
         self.encoders: dict[str, SpeculativeEncoder] = {}
+        self._selection: dict[str, tuple[int, float]] = {}
         if not self.offload_targets:
             for target in targets:
                 self.encoders[target] = SpeculativeEncoder._shared(self, target)
@@ -767,13 +768,17 @@ class MultiTargetEncoder:
         and the rest of the single-pair API (loads it if offloaded; ``free`` drops it)."""
 
         if target not in self.encoders:
-            self.encoders[target] = SpeculativeEncoder._shared(self, target)
+            view = SpeculativeEncoder._shared(self, target)
+            if target in self._selection:
+                view.span_window, view.compressor_alpha = self._selection[target]
+            self.encoders[target] = view
         return self.encoders[target]
 
     def free(self, target: str) -> None:
         view = self.encoders.pop(target, None)
         if view is None:
             return
+        self._selection[target] = view.span_window, view.compressor_alpha
         for name in ("target", "reader", "writer", "direction", "target_tokenizer"):
             setattr(view, name, None)
         del view

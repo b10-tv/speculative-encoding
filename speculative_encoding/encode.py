@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import ctypes
 import threading
 
+import numpy as np
 import torch
 from speculative_encoding.translator.hf import ModelInterface, _base_attention, copy_cache
 import copy
@@ -842,55 +843,66 @@ def select_spans(pooled, count, window=1):
     """The ``min(count, T)`` document rows ``compressed_prefix`` keeps, sorted.
 
     ``window=1`` is the independent top-``count`` of ``pooled`` (the default). ``window=w``
-    keeps non-overlapping runs of ``w`` consecutive rows, greedily the run with the largest
-    summed score first, so a multi-token identifier or number that scores high is kept next
-    to its neighbours instead of losing its middle tokens. The last run is shortened to hit
-    ``count`` exactly, and when no whole run fits between the kept ones the remainder is the
-    best single rows, so those few rows can be partial runs."""
+    keeps non-overlapping runs by descending summed score. Shorten the final run to
+    meet the budget; if no run of the required length fits, take the best free rows."""
 
+    if type(window) is not int or window < 1:
+        raise ValueError("span_window must be a positive integer")
     tokens = int(pooled.numel())
     count = min(int(count), tokens)
-    window = max(1, int(window))
     if count <= 0 or window == 1 or count >= tokens:
         return pooled.topk(count).indices.sort().values
-    scores = pooled.detach().float()
-    taken, picked, left = torch.zeros_like(pooled, dtype=torch.bool), [], count
-    while left > 0:
-        width = min(window, left)
-        sums = torch.nn.functional.pad(scores.cumsum(0), (1, 0))
-        sums = sums[width:] - sums[:-width]  # summed score of every width-run
-        used = torch.nn.functional.pad(taken.int().cumsum(0), (1, 0))
-        free = (used[width:] - used[:-width]) == 0  # runs holding no row picked before
-        if not bool(free.any()):  # no whole run is left: finish with the best single rows
-            picked.extend(scores.masked_fill(taken, float("-inf")).topk(left).indices.tolist())
+
+    # Greedy choices are sequential. Transfer the small score vector once, rather
+    # than synchronizing the device on each argmax. Only overlapping starts change.
+    scores = pooled.detach().to(device="cpu", dtype=torch.float32).numpy()
+    prefix = np.empty(tokens + 1, dtype=np.float64)
+    prefix[0] = 0
+    np.cumsum(scores, dtype=np.float64, out=prefix[1:])
+    taken = np.zeros(tokens, dtype=bool)
+    left = count
+    width = min(window, left)
+    sums = prefix[width:] - prefix[:-width]
+    while left:
+        if left < width:
+            width = left
+            sums = prefix[width:] - prefix[:-width]
+            used = np.cumsum(taken, dtype=np.int64)
+            used[width:] -= used[:-width]
+            sums[used[width - 1:] != 0] = -np.inf
+        first = int(sums.argmax())
+        if sums[first] == -np.inf:
+            free = np.flatnonzero(~taken)
+            taken[free[np.argpartition(scores[free], -left)[-left:]]] = True
             break
-        first = int(sums.masked_fill(~free, float("-inf")).argmax())
         taken[first:first + width] = True
-        picked.extend(range(first, first + width))
+        sums[max(0, first - width + 1):first + width] = -np.inf
         left -= width
-    return torch.tensor(sorted(picked), dtype=torch.long, device=pooled.device)
+    return torch.as_tensor(np.flatnonzero(taken), device=pooled.device, dtype=torch.long)
 
 
 def compressed_prefix(target, translator, compressor, args, states, doc, sample, after_ids,
                       header_cache, translated_cache, doc_states, writer=None, scores_out=None):
     """One question's served cartridge (the query compressor's) and its timings.
 
-    Slots: the ``ceil(T / ratio)`` document rows the target's question attention reads most
-    in the full translated cache (KVzip scoring pooled by ``selection_scores``). The
-    compressor reads the translated decoder states and the question, the target head maps
-    the slots to layer inputs, and the target's own writer turns them into K/V at
+    Slots: ``ceil(T / ratio)`` document rows chosen by ``select_spans`` using the
+    question's KVzip scores. The compressor reads the translated decoder states and
+    question unless ``compressor_alpha=0`` uses the selected states directly. The
+    target head maps slot states to layer inputs, and the writer turns them into K/V at
     consecutive positions after the header (a paged server's prefix; the question then
     follows at header + M). Hybrid targets: sliding-window layers hold the document's real
     last ``min(window, M)`` tokens at the positions just before the question, and
     gated-delta layers the full document's state (``doc_states``), as the question reads
     them in the compressor's training.
 
-    ``scores_out``: an optional dict that receives ``"pooled"``, the ``[T]`` selection
-    scores the slots are the top-k of (float32, CPU; read-only side output, the selection
-    and the prefix are unchanged)."""
+    ``scores_out``: receives the per-token scores before window selection as
+    ``"pooled"`` (float32, CPU). Only the default selector takes their top-k."""
 
     from speculative_encoding.translator import compressor as C
 
+    alpha = getattr(args, "compressor_alpha", 1.0)
+    if type(alpha) not in (float, int) or not 0 <= alpha <= 1:
+        raise ValueError("compressor_alpha must be a number in [0, 1]")
     device = states.device
     header = list(sample.target.header_ids)
     start, tokens = len(header), int(states.shape[0])
@@ -908,7 +920,6 @@ def compressed_prefix(target, translator, compressor, args, states, doc, sample,
     if scores_out is not None:  # after the timed selection, so snap_s is unchanged
         scores_out["pooled"] = pooled.detach().float().cpu()
     started = time.perf_counter()
-    alpha = float(getattr(args, "compressor_alpha", 1.0))
     if alpha > 0.0:
         question = target.layer_inputs(torch.tensor(header + list(after_ids), device=device))[start:]
     with torch.no_grad(), D.autocast(device):
