@@ -838,6 +838,39 @@ def selection_scores(scores):
                         for value in scores.values()]).mean(0)
 
 
+def select_spans(pooled, count, window=1):
+    """The ``min(count, T)`` document rows ``compressed_prefix`` keeps, sorted.
+
+    ``window=1`` is the independent top-``count`` of ``pooled`` (the default). ``window=w``
+    keeps non-overlapping runs of ``w`` consecutive rows, greedily the run with the largest
+    summed score first, so a multi-token identifier or number that scores high is kept next
+    to its neighbours instead of losing its middle tokens. The last run is shortened to hit
+    ``count`` exactly, and when no whole run fits between the kept ones the remainder is the
+    best single rows, so those few rows can be partial runs."""
+
+    tokens = int(pooled.numel())
+    count = min(int(count), tokens)
+    window = max(1, int(window))
+    if count <= 0 or window == 1 or count >= tokens:
+        return pooled.topk(count).indices.sort().values
+    scores = pooled.detach().float()
+    taken, picked, left = torch.zeros_like(pooled, dtype=torch.bool), [], count
+    while left > 0:
+        width = min(window, left)
+        sums = torch.nn.functional.pad(scores.cumsum(0), (1, 0))
+        sums = sums[width:] - sums[:-width]  # summed score of every width-run
+        used = torch.nn.functional.pad(taken.int().cumsum(0), (1, 0))
+        free = (used[width:] - used[:-width]) == 0  # runs holding no row picked before
+        if not bool(free.any()):  # no whole run is left: finish with the best single rows
+            picked.extend(scores.masked_fill(taken, float("-inf")).topk(left).indices.tolist())
+            break
+        first = int(sums.masked_fill(~free, float("-inf")).argmax())
+        taken[first:first + width] = True
+        picked.extend(range(first, first + width))
+        left -= width
+    return torch.tensor(sorted(picked), dtype=torch.long, device=pooled.device)
+
+
 def compressed_prefix(target, translator, compressor, args, states, doc, sample, after_ids,
                       header_cache, translated_cache, doc_states, writer=None, scores_out=None):
     """One question's served cartridge (the query compressor's) and its timings.
@@ -869,21 +902,28 @@ def compressed_prefix(target, translator, compressor, args, states, doc, sample,
     scores = score(target, translated_cache, start, end, list(after_ids), end)
     pooled = selection_scores(scores)
     count = int(C.slot_tokens(tokens, ratio=args.compressor_ratio).numel())
-    slots = pooled.topk(min(count, pooled.numel())).indices.sort().values
+    slots = select_spans(pooled, count, getattr(args, "span_window", 1))
     D.synchronize(device)
     snap_s = time.perf_counter() - started
     if scores_out is not None:  # after the timed selection, so snap_s is unchanged
         scores_out["pooled"] = pooled.detach().float().cpu()
     started = time.perf_counter()
-    question = target.layer_inputs(torch.tensor(header + list(after_ids), device=device))[start:]
+    alpha = float(getattr(args, "compressor_alpha", 1.0))
+    if alpha > 0.0:
+        question = target.layer_inputs(torch.tensor(header + list(after_ids), device=device))[start:]
     with torch.no_grad(), D.autocast(device):
-        rows = compressor.question_streams(
-            args.target, C.question_rows(translator.encoder, args.target, question.to(states.dtype)),
-            streams=states.shape[1])
-        slot_states = compressor(
-            states, rows, slots, state=head.state, slot_positions=start + slots,
-            question_positions=torch.arange(end, end + rows.shape[0], device=device),
-            memory_positions=doc.target_positions.to(device))
+        if alpha > 0.0:
+            rows = compressor.question_streams(
+                args.target, C.question_rows(translator.encoder, args.target, question.to(states.dtype)),
+                streams=states.shape[1])
+            slot_states = compressor(
+                states, rows, slots, state=head.state, slot_positions=start + slots,
+                question_positions=torch.arange(end, end + rows.shape[0], device=device),
+                memory_positions=doc.target_positions.to(device))
+        if alpha < 1.0:  # the slots' own translated decoder states, verbatim or blended in
+            own = states.index_select(0, slots)
+            slot_states = own if alpha <= 0.0 else (
+                (1.0 - alpha) * own.float() + alpha * slot_states.float()).to(own.dtype)
         slot_hidden = head(slot_states)
     D.synchronize(device)
     compress_s = time.perf_counter() - started

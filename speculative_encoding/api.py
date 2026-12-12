@@ -208,7 +208,19 @@ class SpeculativeEncoder:
     checkpoints (e.g. tiny random models, ``examples/quickstart_cpu.py``).
     ``load_source=False``: never load the source model; ``encode`` then needs
     ``source_rows`` or ``memory``. ``translator_revision``: the checkpoint's commit, recorded
-    in every item's ``meta["translator"]`` (``from_pretrained`` reads it from a Hub path)."""
+    in every item's ``meta["translator"]`` (``from_pretrained`` reads it from a Hub path).
+
+    ``span_window`` / ``compressor_alpha`` (attributes, set before ``encode``): how
+    compressed items choose and write their slots. The defaults (1, 1.0) are the released
+    behaviour: independent top-k rows, written by the compressor. ``span_window=w`` keeps
+    runs of ``w`` consecutive rows instead; ``compressor_alpha`` blends the compressor's
+    output with the rows' own states (0 keeps the rows verbatim and skips the compressor).
+    Non-default values are recorded in each compressed item's ``meta``. A
+    ``MultiTargetEncoder`` encodes through its per-target views, so set them on
+    ``enc.encoder(target)``."""
+
+    span_window: int = 1
+    compressor_alpha: float = 1.0
 
     def __init__(self, translator, source: str, target: str, *, compressors=None,
                  device="cuda", level: int | None = None, chunk: int = 32768,
@@ -604,7 +616,9 @@ class SpeculativeEncoder:
                 scores = {} if return_scores is not False else None
                 prefix, slots, timings = E.compressed_prefix(
                     target, self.translator, self.compressors[ratio],
-                    SimpleNamespace(target=self.target_key, compressor_ratio=ratio), states, doc,
+                    SimpleNamespace(target=self.target_key, compressor_ratio=ratio,
+                                    span_window=self.span_window,
+                                    compressor_alpha=self.compressor_alpha), states, doc,
                     sample, question["after_ids"], header_cache, cache, doc_states, self.writer,
                     scores_out=scores)
                 kept = slots.tolist()
@@ -615,6 +629,9 @@ class SpeculativeEncoder:
                              "kept_positions": [int(i) for i in kept],
                              "kept_char_spans": [spans[i] for i in kept],
                              "native_prefix_ids": native_ids}
+                if self.span_window != 1 or self.compressor_alpha != 1.0:
+                    item_meta["span_window"] = int(self.span_window)
+                    item_meta["compressor_alpha"] = float(self.compressor_alpha)
                 if scores is not None:
                     pooled = scores["pooled"]
                     item_meta["selection_score"] = SELECTION_SCORE
